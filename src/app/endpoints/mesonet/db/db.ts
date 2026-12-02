@@ -33,13 +33,13 @@ interface QueryData {
 const MAX_QUERY = 1000000;
 
 const MESONET_EMAIL_MAX = 5
-const MESONET_MEASURMENTS_MAX = 50;
+const MESONET_MEASUREMENTS_MAX = 50;
 
 const baseMesonetMeasurementSlow = slowDown({
   windowMs: 60 * 1000,
-  delayAfter: MESONET_MEASURMENTS_MAX,
+  delayAfter: MESONET_MEASUREMENTS_MAX,
   delayMs: (used: number) => {
-    return 1000 * (used - MESONET_MEASURMENTS_MAX);
+    return 1000 * (used - MESONET_MEASUREMENTS_MAX);
   },
   store: pgStoreSlowMesonetMeasurements
 });
@@ -52,8 +52,8 @@ function mesonetMeasurementSlow(req: any, res: any, next: NextFunction): void {
 
     if(req.slowDown) {
       const used = req.slowDown.current;
-      const remaining = MESONET_MEASURMENTS_MAX - used;
-      const delay = used <= MESONET_MEASURMENTS_MAX ? 0 : 1000 * (used - MESONET_MEASURMENTS_MAX);
+      const remaining = MESONET_MEASUREMENTS_MAX - used;
+      const delay = used <= MESONET_MEASUREMENTS_MAX ? 0 : 1000 * (used - MESONET_MEASUREMENTS_MAX);
 
       res.setHeader('X-Slowdown-Delay', `${delay}ms`);
       res.setHeader('X-Slowdown-Remaining', remaining.toString());
@@ -2432,14 +2432,25 @@ router.patch("/mesonet/db/setFlags", requireAuth("meso_admin"), async (req, res)
     return res.status(400).send(`Invalid location provided.`);
   }
 
+  if(!data) {
+    return res.status(400).send(`Invalid data object provided. Must be an object containing valid flag data or an array of valid flag data`);
+  }
+
   let measurementTable = getMeasurementsTable(location);
   let flagTable = getFlagTable(location);
 
-  const validateFlagData = (flagData: FlagData) => {
+  const flagDataArray = Array.isArray(data) ? data : [data];
+
+  const isValidData = validateArray(flagDataArray, (flagData: FlagData) => {
+    if(!flagData || typeof flagData !== "object") {
+      return false;
+    }
+
     const { stationId, variable, timestamp, screeningMethod, flags, notes } = flagData;
 
     const validateFlagObject = () => {
       if(flags === undefined) return true;
+      if(typeof flags !== "object" || flags === null) return false;
       
       for(let flag in flags) {
         const typedFlag = flag as FlagKey;
@@ -2459,7 +2470,7 @@ router.patch("/mesonet/db/setFlags", requireAuth("meso_admin"), async (req, res)
         }
       }
       return true;
-    }
+    };
 
     return validateType(stationId, ["string"]) &&
       validateType(variable, ["string"]) &&
@@ -2471,43 +2482,64 @@ router.patch("/mesonet/db/setFlags", requireAuth("meso_admin"), async (req, res)
       ) &&
       (notes === undefined || typeof notes === "string") &&
       validateFlagObject();
-  }
+  });
 
-  const isValidData = Array.isArray(data) ? validateArray(data, validateFlagData) : validateFlagData(data as FlagData);
-
-  if(!data || !isValidData) {
+  if(!isValidData) {
     return res.status(400).send(`Invalid data object provided. Must be an object containing valid flag data or an array of valid flag data`);
   }
-
-  const flagDataArray = Array.isArray(data) ? data : [data];
+  
   if(flagDataArray.length === 0) {
     return res.status(200).json({ modified: 0 });
   }
 
-  // Prepare columnar arrays (nullable for partial updates)
-  let stationIds: string[] = [];
-  let variables: string[] = [];
-  let startTimes: string[] = [];
-  let endTimes: string[] = [];
-  let dataQualities: (number | null)[] = [];
-  let encodedFlagsArr: (number | null)[] = [];
-  let screeningMethods: (number | null)[] = [];
-  let notesArr: (string | null)[] = [];
+  const onConflict = overwrite ? `
+    DO UPDATE SET
+      data_quality = COALESCE($5::smallint, ${flagTable}.data_quality),
+      flags = COALESCE($6::integer, ${flagTable}.flags),
+      screening_method = COALESCE($7::smallint, ${flagTable}.screening_method),
+      notes = COALESCE($8::text, ${flagTable}.notes)
+  ` : "DO NOTHING";
 
-  for(const item of flagDataArray) {
-    const { stationId, variable, timestamp, screeningMethod, flags, notes } = item;
+  const query = `
+    INSERT INTO ${flagTable} (timestamp, station_id, variable, data_quality, flags, screening_method, notes)
+    SELECT DISTINCT ON (m.timestamp, m.station_id, v.standard_name)
+      m.timestamp,
+      m.station_id,
+      v.standard_name,
+      COALESCE($5::smallint, 0::smallint),
+      COALESCE($6::integer, 0::integer),
+      COALESCE($7::smallint, 0::smallint),
+      $8::text
+    FROM ${measurementTable} m
+    JOIN version_translations v
+      ON v.program = m.version
+      AND v.alias = m.variable
+    WHERE m.station_id = $1::character(4)
+      AND v.standard_name = $2::character varying(255)
+      AND m.timestamp >= $3::timestamptz
+      AND m.timestamp <= $4::timestamptz
+    ON CONFLICT (timestamp, station_id, variable)
+    ${onConflict};
+  `;
+
+  let totalModified = 0;
+
+  for(const flagData of flagDataArray) {
+    const { stationId, variable, timestamp, screeningMethod, flags, notes } = flagData;
 
     let encodedFlags: number | null = null;
     let dataQuality: number | null = null;
 
     if(flags !== undefined) {
       encodedFlags = encodeFlags(flags);
-      dataQuality = 0;
       let worstFlag = 0;
       for(let flag in flags) {
         const typedFlag = flag as FlagKey;
         const flagValue = flags[typedFlag];
-        const parsedFlagValue = typeof flagValue === "number" ? flagValue : FLAG_TRANSLATIONS.lookup(flagValue.toLowerCase() as FlagValuesKey);
+        if(flagValue === undefined) continue;
+        const parsedFlagValue = typeof flagValue === "number"
+          ? flagValue
+          : FLAG_TRANSLATIONS.lookup(flagValue.toLowerCase() as FlagValuesKey);
         if(worstFlag < parsedFlagValue) {
           worstFlag = parsedFlagValue;
         }
@@ -2516,97 +2548,45 @@ router.patch("/mesonet/db/setFlags", requireAuth("meso_admin"), async (req, res)
     }
 
     let parsedScreeningMethod: number | null = null;
-    if (screeningMethod !== undefined) {
-      parsedScreeningMethod = typeof screeningMethod === "number" 
-        ? screeningMethod 
+    if(screeningMethod !== undefined) {
+      parsedScreeningMethod = typeof screeningMethod === "number"
+        ? screeningMethod
         : FLAG_METHOD_TRANSLATIONS.lookup(screeningMethod.toLowerCase() as FlagMethodValuesKey);
     }
 
     let startStr: string;
     let endStr: string;
-    
-    if (typeof timestamp === "string") {
+    if(typeof timestamp === "string") {
       startStr = new Date(timestamp).toISOString();
-      endStr = startStr; 
-    } else {
+      endStr = startStr;
+    }
+    else {
       startStr = new Date(timestamp.start).toISOString();
-      // use infinity if no end provided to go through end of data
-      endStr = timestamp.end ? new Date(timestamp.end).toISOString() : 'infinity';
+      endStr = timestamp.end ? new Date(timestamp.end).toISOString() : "infinity";
     }
 
-    stationIds.push(stationId);
-    variables.push(variable);
-    startTimes.push(startStr);
-    endTimes.push(endStr);
-    dataQualities.push(dataQuality);
-    encodedFlagsArr.push(encodedFlags);
-    screeningMethods.push(parsedScreeningMethod);
-    notesArr.push(notes !== undefined ? notes : null);
-  }
+    const params = [
+      stationId,
+      variable,
+      startStr,
+      endStr,
+      dataQuality,
+      encodedFlags,
+      parsedScreeningMethod,
+      notes !== undefined ? notes : null
+    ];
 
-  let onConflict = overwrite ? `
-    DO UPDATE SET
-      data_quality = EXCLUDED.data_quality,
-      flags = EXCLUDED.flags,
-      screening_method = EXCLUDED.screening_method,
-      notes = EXCLUDED.notes;
-  ` : "DO NOTHING;";
+    try {
+      totalModified += await mesonetDBAdmin.queryNoRes(query, params);
+    }
+    catch(e) {
+      res.locals.setErrorMsg(String(e));
+      return res.status(500).send(`Database error during batch update`);
+    }
+      }
 
-  // Use LEFT JOIN to handle partial updates
-  let query = `
-    INSERT INTO ${flagTable} (timestamp, station_id, variable, data_quality, flags, screening_method, notes)
-    SELECT DISTINCT ON (m.timestamp, m.station_id, v.standard_name)
-      m.timestamp, 
-      m.station_id, 
-      v.standard_name, 
-      COALESCE(i.data_quality, existing.data_quality, 0::smallint), 
-      COALESCE(i.flags, existing.flags, 0::integer), 
-      COALESCE(i.screening_method, existing.screening_method, 0::smallint),
-      COALESCE(i.notes, existing.notes)
-    FROM UNNEST(
-      $1::character(4)[],           -- stationIds
-      $2::character varying(255)[], -- variables
-      $3::timestamptz[],            -- startTimes
-      $4::timestamptz[],            -- endTimes
-      $5::smallint[],               -- dataQualities
-      $6::integer[],                -- encodedFlagsArr
-      $7::smallint[],               -- screeningMethods
-      $8::text[]                    -- notesArr
-    ) AS i(station_id, variable, start_time, end_time, data_quality, flags, screening_method, notes)
-    JOIN ${measurementTable} m ON m.station_id = i.station_id
-          AND m.timestamp >= i.start_time 
-          AND m.timestamp <= i.end_time
-    JOIN version_translations v ON v.program = m.version 
-          AND v.alias = m.variable
-          AND v.standard_name = i.variable
-    LEFT JOIN ${flagTable} existing ON existing.station_id = m.station_id 
-          AND existing.timestamp = m.timestamp 
-          AND existing.variable = v.standard_name
-    ON CONFLICT (timestamp, station_id, variable)
-    ${onConflict}
-  `;
-
-  let params = [
-    stationIds, 
-    variables, 
-    startTimes, 
-    endTimes, 
-    dataQualities, 
-    encodedFlagsArr, 
-    screeningMethods,
-    notesArr
-  ];
-
-  try {
-    let modified = await mesonetDBAdmin.queryNoRes(query, params);
-    
-    return res.status(200).json({ modified });
-  }
-  catch (e) {
-    return res.status(500).send(`Database error during batch update`);
-  }
+  return res.status(200).json({ modified: totalModified });
 });
-
 
 
 
