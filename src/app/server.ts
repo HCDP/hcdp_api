@@ -40,7 +40,7 @@ process.env["NODE_ENV"] = "production";
 const app = express();
 
 app.options('*', cors());
-app.set("trust proxy", ["loopback", "linklocal", "uniquelocal", "128.171.121.6"]);
+app.set("trust proxy", ["loopback", "linklocal", "uniquelocal", "128.171.215.23"]);
 
 //compress all HTTP responses
 app.use(compression());
