@@ -2417,13 +2417,100 @@ function decodeFlags(encodedValue: number, numeric: boolean): Record<FlagKey, Fl
 type FlagData = {
   stationId: string,
   variable: string,
-  timestamp: string | { start: string, end?: string },
+  timestamp: string | { start?: string, end?: string },
   screeningMethod?: number | string,
   flags?: Partial<Record<FlagKey, number | FlagValuesKey>>,
   notes?: string
 };
 
-router.patch("/mesonet/db/setFlags", requireAuth("meso_admin"), async (req, res) => {
+
+
+router.delete("/mesonet/db/flags", requireAuth("meso_admin"), async (req, res) => {
+  let { location, data }: { location: string, data: FlagData | FlagData[] } = req.body;
+
+  if(!mesonetLocations.includes(location)) {
+    return res.status(400).send(`Invalid location provided.`);
+  }
+
+  if(!data) {
+    return res.status(400).send(`Invalid data object provided. Must be an object containing valid flag data or an array of valid flag data`);
+  }
+
+  let flagTable = getFlagTable(location);
+
+  const flagDataArray = Array.isArray(data) ? data : [data];
+
+  const isValidData = validateArray(flagDataArray, (flagData: FlagData) => {
+    if(!flagData || typeof flagData !== "object") {
+      return false;
+    }
+
+    const { stationId, variable, timestamp } = flagData;
+
+    return validateType(stationId, ["string"]) &&
+      validateType(variable, ["string"]) &&
+      validateRangedTimestamp(timestamp, true);
+  });
+
+  if(!isValidData) {
+    return res.status(400).send(`Invalid data object provided. Must be an object containing valid flag data or an array of valid flag data`);
+  }
+
+  if(flagDataArray.length === 0) {
+    return res.status(200).json({ modified: 0 });
+  }
+  
+
+  let totalModified = 0;
+
+  for(const flagData of flagDataArray) {
+    const { stationId, variable, timestamp } = flagData;
+
+    let params = [stationId, variable];
+    let timeClauses = []
+
+    if(typeof timestamp === "string") {
+      params.push(timestamp)
+      timeClauses.push(`timestamp = $${params.length}`);
+    }
+    else {
+      if(timestamp.start) {
+        params.push(timestamp.start)
+        timeClauses.push(`timestamp >= $${params.length}`);
+      }
+      if(timestamp.end) {
+        params.push(timestamp.end)
+        timeClauses.push(`timestamp <= $${params.length}`);
+      }
+    }
+
+    let whereClause = "WHERE station_id = $1 AND variable = $2";
+    if(timeClauses.length > 0) {
+      whereClause += ` AND ${timeClauses.join(" AND ")}`;
+    }
+
+    const query = `
+      DELETE FROM ${flagTable}
+      ${whereClause};
+    `;
+
+    try {
+      totalModified += await mesonetDBAdmin.queryNoRes(query, params);
+    }
+    catch(e) {
+      res.locals.setErrorMsg(String(e));
+      return res.status(500).send(`Database error during batch delete`);
+    }
+  }
+
+  return res.status(200).json({ modified: totalModified });
+});
+
+
+
+
+
+router.patch(["/mesonet/db/flags", "/mesonet/db/setFlags"], requireAuth("meso_admin"), async (req, res) => {
   let { overwrite, location, data }: { overwrite: boolean, location: string, data: FlagData | FlagData[] } = req.body;
   
   overwrite = parseBoolParam(overwrite, true);

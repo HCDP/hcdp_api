@@ -156,14 +156,14 @@ export function validateDateString(value: any): boolean {
   return validateType(value, ['string']) && !isNaN(Date.parse(value));
 }
 
-export function validateRangedTimestamp(timestamp: any): boolean {
+export function validateRangedTimestamp(timestamp: any, startOptional: boolean = false): boolean {
   // Handle the primitive string case
   if(validateType(timestamp, ['string'])) {
     return validateDateString(timestamp);
   }
   if(validateType(timestamp, ["object"]) && timestamp !== null) {
-    if(!validateDateString(timestamp.start)) {
-      return false;
+    if((!startOptional && !timestamp.start) || !validateDateString(timestamp.start)) {
+      return false
     }
     // end is optional, but if provided must be a valid date string
     if(timestamp.end !== undefined && !validateDateString(timestamp.end)) {
