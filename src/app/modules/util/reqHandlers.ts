@@ -179,16 +179,59 @@ export function initAndLog(req: Request, res: Response, next: NextFunction) {
 
 
 
+const CLIENT_BODY_ERROR_MESSAGES: Record<string, string> = {
+  "entity.parse.failed": "Invalid JSON payload.",
+  "entity.too.large": "Request payload too large.",
+  "encoding.unsupported": "Unsupported content encoding.",
+  "charset.unsupported": "Unsupported charset.",
+  "request.aborted": "Request aborted by client.",
+  "request.size.invalid": "Request size did not match Content-Length."
+};
+
 export function errorHandler(err: any, req: Request, res: Response, next: NextFunction) {
-  if(res.locals.recordUnhandledError) {
-    void res.locals.recordUnhandledError(err);
+  // parse out status from error if exists, otherwise set to 500
+  let status = 500;
+  if(typeof err?.status === "number") {
+    status = err.status;
   }
-  else {
-    console.error("Unhandled error before initAndLog:", err);
+  else if(typeof err?.statusCode === "number") {
+    status = err.statusCode;
   }
 
+  let clientMessage = "An unexpected error occurred.";
+  let errorClass = Math.floor(status / 100) * 100;
+
+  // handle 4xx client/middleware errors
+  if(errorClass === 400) {
+    clientMessage = "Bad request.";
+    if(typeof err?.type === "string" && CLIENT_BODY_ERROR_MESSAGES[err.type]) {
+      clientMessage = CLIENT_BODY_ERROR_MESSAGES[err.type];
+    }
+    else if(err?.expose && err.message) {
+      clientMessage = err.message;
+    }
+
+    // if initAndLog has setup setErrorMsg, set the error message for logging
+    if(res.locals.setErrorMsg) {
+      res.locals.setErrorMsg(`${err?.type || "client_error"}: ${err?.message || String(err)}`);
+    }
+  }
+  // unexpected 5xx server errors, record unhandled error and notify admins
+  else {
+    status = errorClass === 500 ? status : 500;
+    if(res.locals.recordUnhandledError) {
+      void res.locals.recordUnhandledError(err);
+    }
+    else {
+      console.error("Unhandled error before initAndLog:", err);
+    }
+  }
+
+  
+
+  // ensure request properly terminated and send error messaging if not already terminated
   if(!res.headersSent) {
-    res.status(500).send("An unexpected error occurred.");
+    res.status(status).send(clientMessage);
   }
   else if(!res.writableEnded) {
     res.end();
