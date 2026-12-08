@@ -1,32 +1,42 @@
-FROM node:22-slim
+# ---- Stage 1: Build TS & C++ ----
+FROM node:26-bookworm-slim AS builder
 
-RUN apt-get update && apt-get install -y \
-  zip \
-  uuid-runtime \
+RUN apt-get update && apt-get install -y --no-install-recommends \
   g++ \
-  curl \
-  python3-openstackclient \
   && rm -rf /var/lib/apt/lists/*
 
-# Create app directory
 WORKDIR /api
 
-# Install app dependencies
 COPY package*.json ./
-RUN npm install
+RUN npm ci
 
 COPY tsconfig.json ./
 COPY tiffextract ./tiffextract
 COPY src ./src
 
-EXPOSE 8080
-
-# Don't use npm start because signals are handled weird. To get a graceful stop need to run node server.js directly
-# https://medium.com/@becintec/building-graceful-node-applications-in-docker-4d2cd4d5d392
-
-# Compile
 RUN npm run build
 RUN g++ ./tiffextract/driver.cpp -o dist/assets/tiffextract.out -fopenmp
+RUN npm prune --omit=dev
+
+# ---- Stage 2: Lean Runtime ----
+FROM node:26-bookworm-slim
+
+# libgomp1 provides the OpenMP runtime for tiffextract.out without shipping g++
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  zip \
+  uuid-runtime \
+  libgomp1 \
+  curl \
+  python3-openstackclient \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /api
+
+COPY --from=builder /api/package*.json ./
+COPY --from=builder /api/node_modules ./node_modules
+COPY --from=builder /api/dist ./dist
+
+EXPOSE 8080
 
 ARG API_VERSION=unknown
 ENV API_VERSION=$API_VERSION
